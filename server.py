@@ -15,6 +15,42 @@ def ecos(key,code,item,start,end):
  if not rows:raise ValueError('ECOS 응답 코드: '+str(obj.get('RESULT',{}).get('CODE','없음')))
  if any(r.get('ITEM_CODE1')!=item for r in rows):raise ValueError('통계 항목 불일치')
  return [{'date':r['TIME'][:4]+'-'+r['TIME'][4:6], 'value':float(r['DATA_VALUE']), 'source':'한국은행 ECOS '+code+'/'+item} for r in rows]
+# Resolve item codes from official metadata rather than guessing codes.
+def finance_extra(key, now, start):
+ import math,re
+ result={}; errors={}
+ def norm(x):return re.sub(r'[^가-힣a-zA-Z0-9]','',str(x)).lower()
+ def api(service,*parts):
+  url='https://ecos.bok.or.kr/api/'+service+'/'+ '/'.join(urllib.parse.quote(str(x),safe='') for x in [key,'json','kr',*parts])
+  obj=json.loads(get(url)); block=obj.get(service,{})
+  if not block.get('row'):raise ValueError('ECOS 응답 코드: '+str(obj.get('RESULT',{}).get('CODE','없음')))
+  return block
+ for code,cycle,specs in [('817Y002','D', [('bond3','국고채 3년', ['국고채3년','국고채3년물']),('bond10','국고채 10년',['국고채10년','국고채10년물'])]),('121Y006','M',[('sme','중소기업 대출금리',['중소기업대출','중소기업대출금리']),('corporate','기업 대출금리',['기업대출','기업대출금리'])])]:
+  try:
+   block=api('StatisticItemList',1,1000,code); meta=block['row']
+   if int(block.get('list_total_count',len(meta)))>len(meta):raise ValueError('메타데이터 페이지 누락')
+  except Exception as e:
+   for name,_,_ in specs:errors[name]=diagnostic(e)
+   continue
+  for name,label,aliases in specs:
+   try:
+    matches=[r for r in meta if norm(r.get('ITEM_NAME')) in aliases and r.get('CYCLE')==cycle and r.get('UNIT_NAME')=='%']
+    if len(matches)!=1:raise ValueError('통계 항목 불일치: '+label)
+    item=matches[0]; ic=item['ITEM_CODE']; a=(now-datetime.timedelta(days=90)).strftime('%Y%m%d') if cycle=='D' else start; b=now.strftime('%Y%m%d' if cycle=='D' else '%Y%m')
+    block=api('StatisticSearch',1,1000,code,cycle,a,b,ic); rows=block['row']
+    if int(block.get('list_total_count',len(rows)))>len(rows):raise ValueError('페이지 누락')
+    clean=[]
+    for r in rows:
+     if r.get('ITEM_CODE1')!=ic or norm(r.get('ITEM_NAME1')) not in aliases or r.get('UNIT_NAME')!='%':raise ValueError('통계 항목 불일치')
+     try:v=float(r['DATA_VALUE'])
+     except (ValueError,TypeError):continue
+     if not math.isfinite(v):continue
+     t=r['TIME']; date=t[:4]+'-'+t[4:6]+('-'+t[6:8] if cycle=='D' else '')
+     clean.append({'date':date,'value':v,'source':'한국은행 ECOS '+code+'/'+ic,'name':r['ITEM_NAME1'],'unit':'%','cycle':cycle,'table':r.get('STAT_NAME','')})
+    if not clean:raise ValueError('통계 항목 불일치: 유효값 없음')
+    result[name]=sorted(clean,key=lambda r:r['date'])
+   except Exception as e:errors[name]=diagnostic(e)
+ return result,errors
 DISTRICTS={"41591":"만세구","41593":"효행구","41595":"병점구","41597":"동탄구"}
 def trade(key,month,kind,region):
  service='RTMSDataSvcLandTrade' if kind=='land' else 'RTMSDataSvcInduTrade'; operation='getRTMSDataSvcLandTrade' if kind=='land' else 'getRTMSDataSvcInduTrade'
@@ -75,6 +111,9 @@ def collect_market():
    if not key:raise ValueError('ECOS_KEY 미설정')
    out['series'][name]=ecos(key,code,item,dates[0],dates[-1])
   except Exception as e:out['errors'][name]=diagnostic(e)
+ if key:
+  extra,extra_errors=finance_extra(key,now,dates[0]);out['series'].update(extra);out['finance_errors']=extra_errors
+ else:out['finance_errors']={k:'ECOS_KEY 미설정' for k in ('bond3','bond10','sme','corporate')}
  for kind in ['land','factory']:
   try:
    if not public:raise ValueError('DATA_GO_KR_KEY 미설정')
@@ -201,7 +240,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V4.4 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V4.9 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
