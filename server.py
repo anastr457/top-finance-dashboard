@@ -140,16 +140,34 @@ def manual_national_counts():
   return result
  except (ValueError,TypeError,KeyError,AttributeError):return {}
 
+def industrial_row(r):
+ import re
+ names=[re.sub(r'\s+','',str(r.get('C'+str(i)+'_NM') or '')) for i in range(1,9)]
+ # KOSIS can flatten hierarchy into fewer response dimensions. Only exact national industrial aggregate accepted.
+ if names[0]!='전국' or names.count('공업용')!=1:return False
+ return all(n in ('','전국','소계','합계','계','건물용도','공업용') for n in names) and names.count('전국')==1
+
 def national_counts(dates):
  import re
- result={}; errors={}
+ result={}; errors={}; nationwide=None
  key=os.getenv('KOSIS_KEY','').strip()
  for kind,table,items in [('land','DT_408_2006_S0070','13103130732'),('factory','DT_408_2006_S0010','13103114396')]:
   k='national_'+kind
   try:
    if not key:raise ValueError('KOSIS_KEY 미설정')
    query={'orgId':'408','tblId':table,'itmId':items+'T1','objL1':'ALL','objL2':'ALL' if kind=='factory' else '',**{'objL'+str(i):'' for i in range(3,9)},'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','newEstPrdCnt':'2'}
+   if kind=='factory':
+    if nationwide:query['objL1']=nationwide
+    query['newEstPrdCnt']='1'
+    query['outputFields']='ORG_ID+TBL_ID+OBJ_ID+NM+ITM_ID+ITM_NM+UNIT_NM+PRD_SE+PRD_DE+'
    rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
+   if kind=='factory' and isinstance(rows,list) and rows and 'err' not in rows[0]:
+    periods=sorted({str(r.get('PRD_DE','')) for r in rows if re.fullmatch(r'\d{6}',str(r.get('PRD_DE','')))})
+    if periods:
+     t=datetime.datetime.strptime(periods[-1],'%Y%m').date()-datetime.timedelta(days=1)
+     q=dict(query);q.pop('newEstPrdCnt',None);q.update(startPrdDe=t.strftime('%Y%m'),endPrdDe=t.strftime('%Y%m'))
+     part=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',q))
+     if isinstance(part,list) and part and 'err' not in part[0]:rows.extend(part)
    if kind=='factory' and ((isinstance(rows,dict) and str(rows.get('err'))=='31') or (isinstance(rows,list) and rows and str(rows[0].get('err'))=='31')):
     rows=[]
     for offset in range(1,7):
@@ -171,18 +189,35 @@ def national_counts(dates):
     if str(r.get('TBL_ID'))!=table or norm(r.get('UNIT_NM')) not in ('필지','필지(필지)') or str(r.get('ITM_ID'))!=items+'T1':continue
     if norm(r.get('C1_NM'))!='전국':continue
     if kind=='land':
+     if r.get('C1'):nationwide=str(r['C1'])
      if norm(r.get('C2_NM')) not in ('','소계','합계','계'):continue
     else:
-     if norm(r.get('C2_NM')) not in ('소계','합계','계') or norm(r.get('C3_NM'))!='건물용도' or norm(r.get('C4_NM'))!='공업용' or norm(r.get('C5_NM')) not in ('소계','합계','계'):continue
+     if not industrial_row(r):continue
     t=str(r.get('PRD_DE',''));v=str(r.get('DT','')).replace(',','')
     if not re.fullmatch(r'\d{4}(0[1-9]|1[0-2])',t) or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
     if t in clean:raise ValueError('중복 분류: 전국 소계 확인 필요')
     clean[t]={'date':t[:4]+'-'+t[4:],'count':int(v.split('.')[0]),'unit':'필지','source':'한국부동산원 · KOSIS '+table+(' · 매매' if kind=='land' else ' · 전체 거래(매매 외 포함 가능)'),'comparable':False}
-   if not clean:raise ValueError('전국 분류 또는 필지 단위 응답 확인 필요')
+   if not clean:
+    samples=[]
+    for r in rows:
+     if norm(r.get('C1_NM'))=='전국':
+      v=' / '.join(str(r.get('C'+str(i)+'_NM',''))[:30] for i in range(1,9)).strip(' /')+' · '+str(r.get('UNIT_NM',''))[:20]
+      if v not in samples:samples.append(v)
+    raise ValueError('전국 분류 또는 필지 단위 응답 확인 필요 · '+(' ; '.join(samples[:8]) or '전국 행 없음'))
    result[k]=[clean[t] for t in sorted(clean)]
-  except ValueError as e:errors[k]=str(e)[:100] if str(e).startswith(('KOSIS','중복 분류','전국 분류')) else diagnostic(e)
+  except ValueError as e:errors[k]=str(e)[:600] if str(e).startswith(('KOSIS','중복 분류','전국 분류')) else diagnostic(e)
   except Exception as e:errors[k]=diagnostic(e)
  return result,errors
+
+def cached_month(kind,month,region):
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('CREATE TABLE IF NOT EXISTS month_cache (kind TEXT, month TEXT, region TEXT, stamp TEXT, payload TEXT, PRIMARY KEY(kind,month,region))')
+  row=db.execute('SELECT stamp,payload FROM month_cache WHERE kind=? AND month=? AND region=?',(kind,month,region)).fetchone()
+  return (row[0],json.loads(row[1])) if row else None
+
+def save_month(kind,month,region,stamp,part):
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('INSERT OR REPLACE INTO month_cache VALUES (?,?,?,?,?)',(kind,month,region,stamp,json.dumps(part,ensure_ascii=False)))
 
 def collect_market():
  out={'series':{},'errors':{},'transactions':[],'retrieved':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).isoformat(),'region':('화성시 4개 구 통합' if os.getenv('REGION_CODE','all')=='all' else DISTRICTS[os.getenv('REGION_CODE')])+' (API 관할 검증 필요)' }
@@ -210,19 +245,29 @@ def collect_market():
      data.append({'date':month[:4]+'-'+month[4:],'count':None,'amount':None,'source':'구 신설 이전 · 구별 비교 불가','details':[]});continue
     for region in (['41590'] if month<'202602' else codes):
      try:
-      if limited:raise ValueError('HTTP 429 이후 호출 중단')
-      part=trade(public,month,kind,region); rows.extend(r for r in part if not r['cancel'])
+      cached=cached_month(kind,month,region)
+      old_month=month < dates[-3] if len(dates)>=3 else False
+      if cached and old_month:
+       part=cached[1]; stamp=cached[0]
+      else:
+       if limited:raise ValueError('HTTP 429 이후 호출 중단')
+       part=trade(public,month,kind,region);stamp=out['retrieved'];save_month(kind,month,region,stamp,part)
+       time.sleep(1)
+      rows.extend(r for r in part if not r['cancel'])
       for r in part: out.setdefault('observed',[]).append(dict(r,month=month[:4]+'-'+month[4:],kind=kind))
-      details.append({'region':DISTRICTS.get(region,'기존 화성시'), 'code':region,'count':sum(not r['cancel'] for r in part),'status':'응답 수신' if part else '정상 응답 · 유효 거래 0건'})
+      details.append({'region':DISTRICTS.get(region,'기존 화성시'), 'code':region,'count':sum(not r['cancel'] for r in part),'status':'보관 자료 '+stamp[:19] if stamp!=out['retrieved'] else ('응답 수신' if part else '정상 응답 · 유효 거래 0건'),'retrieved':stamp})
       # Validated success code and totalCount=0 are legitimate zero responses.
      except Exception as e:
       if isinstance(e,urllib.error.HTTPError) and e.code==429:limited=True
-      failed=True;details.append({'region':DISTRICTS.get(region,'기존 화성시'),'code':region,'count':None,'status':diagnostic(e)})
+      if cached:
+       part=cached[1];rows.extend(r for r in part if not r['cancel']);details.append({'region':DISTRICTS.get(region,'기존 화성시'),'code':region,'count':sum(not r['cancel'] for r in part),'status':'보관 자료 · '+diagnostic(e),'retrieved':cached[0]})
+      else:
+       failed=True;details.append({'region':DISTRICTS.get(region,'기존 화성시'),'code':region,'count':None,'status':diagnostic(e)})
     for row in rows:
      out['transactions'].append(dict(row,month=month[:4]+'-'+month[4:],kind=kind,partial=failed))
     bp=[r['building_price'] for r in rows if r['building_price'] is not None]
     prices=[r['price'] for r in rows if r['price'] is not None]
-    data.append({'date':month[:4]+'-'+month[4:],'count':None if failed else len(rows),'amount':sum(r['amount'] for r in rows) if not failed and all(r['amount'] is not None for r in rows) else None,'price':statistics.median(prices) if prices and not failed else None,'price_samples':len(prices),'building_price':statistics.median(bp) if bp and not failed else None,'building_samples':len(bp),'source':'국토교통부 실거래 API (잠정 집계)','details':details})
+    data.append({'date':month[:4]+'-'+month[4:],'count':None if failed else len(rows),'amount':sum(r['amount'] for r in rows) if not failed and all(r['amount'] is not None for r in rows) else None,'price':statistics.median(prices) if prices and not failed else None,'price_samples':len(prices),'building_price':statistics.median(bp) if bp and not failed else None,'building_samples':len(bp),'source':'국토교통부 실거래 API (잠정 집계)','details':details,'cached':any(x.get('retrieved') and x['retrieved']!=out['retrieved'] for x in details),'oldest_retrieved':min((x['retrieved'] for x in details if x.get('retrieved')),default=out['retrieved'])})
    out['series'][kind]=sorted(data,key=lambda r:r['date'])
   except Exception as e:out['errors'][kind]=diagnostic(e)
  national, national_errors=national_counts(dates);out['series'].update(national);out['national_errors']=national_errors
@@ -294,7 +339,7 @@ def health_report():
  for k in ('base','loan','bond3','bond10','sme','corporate','land','factory','national_land','national_factory'):
   rows=series.get(k,[]); valid=[r for r in rows if r.get('count' if k in ('land','factory','national_land','national_factory') else 'value') is not None]
   failures=[x for r in rows for x in r.get('details',[]) if x.get('count') is None]
-  items.append({'id':k,'status':'오류' if k in errors else '부분 조회' if rows and len(valid)<len(rows) else '수신 완료' if valid else '미조회','detail':errors.get(k) or ('지역별 실패 '+str(len(failures))+'건: '+ '; '.join(sorted({str(x.get('region'))+' '+str(x.get('status')) for x in failures}))[:500] if failures else ''),'valid':len(valid),'total':len(rows),'date':valid[-1].get('date') if valid else None})
+  items.append({'id':k,'status':'오류' if k in errors else '부분 조회' if rows and (len(valid)<len(rows) or any(r.get('cached') for r in rows)) else '수신 완료' if valid else '미조회','detail':errors.get(k) or ('지역별 실패 '+str(len(failures))+'건: '+ '; '.join(sorted({str(x.get('region'))+' '+str(x.get('status')) for x in failures}))[:500] if failures else ''),'valid':len(valid),'total':len(rows),'date':valid[-1].get('date') if valid else None})
  return {'retrieved':d.get('retrieved'),'items':items,'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'kosis':bool(os.getenv('KOSIS_KEY')),'hosted':bool(os.getenv('PORT')),'auto':dict(auto_state)}
 
 def scheduler():
@@ -365,7 +410,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.3.1 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.3.2 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
