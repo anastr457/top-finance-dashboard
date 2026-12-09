@@ -8,7 +8,12 @@ if os.getenv('DATA_DIR'):
  os.chdir(os.environ['DATA_DIR'])
 def get(url,params=None):
  if params:url+='?'+urllib.parse.urlencode(params)
- with urllib.request.urlopen(url,timeout=25) as r:return r.read()
+ for attempt in range(2):
+  try:
+   with urllib.request.urlopen(url,timeout=25) as r:return r.read()
+  except (urllib.error.URLError,TimeoutError) as e:
+   if attempt or (isinstance(e,urllib.error.HTTPError) and e.code not in (429,500,502,503,504)):raise
+   time.sleep(1)
 def ecos(key,code,item,start,end):
  url='https://ecos.bok.or.kr/api/StatisticSearch/'+ '/'.join([urllib.parse.quote(key,safe=''),'json','kr','1','100',code,'M',start,end,item])
  obj=json.loads(get(url)); rows=obj.get('StatisticSearch',{}).get('row',[])
@@ -143,7 +148,12 @@ def national_counts(dates):
    if not key:raise ValueError('KOSIS_KEY 미설정')
    query={'orgId':'408','tblId':table,'itmId':items+'T1+'+items+'T2+','objL1':'ALL','objL2':'ALL' if kind=='factory' else '',**{'objL'+str(i):'' for i in range(3,9)},'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','newEstPrdCnt':'12','outputFields':'ORG_ID+TBL_ID+TBL_NM+OBJ_ID+NM+ITM_ID+ITM_NM+UNIT_NM+PRD_SE+PRD_DE+'}
    rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
-   if not isinstance(rows,list):raise ValueError('KOSIS 응답 오류')
+   if isinstance(rows,dict) or (isinstance(rows,list) and rows and isinstance(rows[0],dict) and 'err' in rows[0]):
+    err=rows if isinstance(rows,dict) else rows[0]
+    code=str(err.get('err',err.get('code','unknown')))
+    code=code if re.fullmatch(r'[A-Za-z0-9_-]{1,24}',code) else 'unknown'
+    raise ValueError('KOSIS 오류 코드: '+code)
+   if not isinstance(rows,list):raise ValueError('KOSIS 응답 형식 오류')
    clean={}
    def norm(v):return re.sub(r'\s+','',str(v or ''))
    for r in rows:
@@ -159,7 +169,7 @@ def national_counts(dates):
     clean[t]={'date':t[:4]+'-'+t[4:],'count':int(v.split('.')[0]),'unit':'필지','source':'한국부동산원 · KOSIS '+table+(' · 매매' if kind=='land' else ' · 전체 거래(매매 외 포함 가능)'),'comparable':False}
    if not clean:raise ValueError('전국 분류 또는 필지 단위 응답 확인 필요')
    result[k]=[clean[t] for t in sorted(clean)]
-  except ValueError as e:errors[k]=str(e)[:100]
+  except ValueError as e:errors[k]=str(e)[:100] if str(e).startswith(('KOSIS','중복 분류','전국 분류')) else diagnostic(e)
   except Exception as e:errors[k]=diagnostic(e)
  return result,errors
 
@@ -236,7 +246,7 @@ def latest():
   db.execute('CREATE TABLE IF NOT EXISTS snapshots (stamp TEXT PRIMARY KEY, payload TEXT NOT NULL)')
   for (payload,) in db.execute('SELECT payload FROM snapshots ORDER BY stamp DESC'):
    d=json.loads(payload)
-   if not d.get('errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')):return d
+   if not d.get('errors') and not d.get('national_errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')):return d
  return None
 
 def latest_attempt():
@@ -245,14 +255,33 @@ def latest_attempt():
   row=db.execute('SELECT payload FROM snapshots ORDER BY stamp DESC LIMIT 1').fetchone()
   return json.loads(row[0]) if row else None
 
+def display_attempt():
+ d=latest_attempt()
+ if not d:return d
+ d['fallback']={}
+ with sqlite3.connect('market_history.sqlite3') as db:
+  for (payload,) in db.execute('SELECT payload FROM snapshots ORDER BY stamp DESC LIMIT 100'):
+   old=json.loads(payload)
+   if old.get('region')!=d.get('region'):continue
+   for k in ('land','factory','national_land','national_factory','base'):
+    current=d.get('series',{}).get(k,[])
+    prior=old.get('series',{}).get(k,[])
+    if k in ('land','factory'):
+     target=(datetime.datetime.now(KST).date().replace(day=1)-datetime.timedelta(days=1)).strftime('%Y-%m')
+     if any(r.get('date')==target and r.get('count') is not None for r in current):continue
+     if not any(r.get('date')==target and r.get('count') is not None for r in prior):continue
+    elif current:continue
+    if prior and k not in d['fallback']:d['fallback'][k]={'rows':prior,'retrieved':old.get('retrieved')}
+ return d
+
 def health_report():
- d=latest_attempt() or {}; series=d.get('series',{}); errors={**d.get('errors',{}),**d.get('finance_errors',{})}
+ d=latest_attempt() or {}; series=d.get('series',{}); errors={**d.get('errors',{}),**d.get('finance_errors',{}),**d.get('national_errors',{})}
  items=[]
- for k in ('base','loan','bond3','bond10','sme','corporate','land','factory'):
-  rows=series.get(k,[]); valid=[r for r in rows if r.get('count' if k in ('land','factory') else 'value') is not None]
+ for k in ('base','loan','bond3','bond10','sme','corporate','land','factory','national_land','national_factory'):
+  rows=series.get(k,[]); valid=[r for r in rows if r.get('count' if k in ('land','factory','national_land','national_factory') else 'value') is not None]
   failures=[x for r in rows for x in r.get('details',[]) if x.get('count') is None]
-  items.append({'id':k,'status':'오류' if k in errors else '부분 조회' if rows and len(valid)<len(rows) else '수신 완료' if valid else '미조회','detail':errors.get(k) or ('지역별 실패 '+str(len(failures))+'건' if failures else ''),'valid':len(valid),'total':len(rows),'date':valid[-1].get('date') if valid else None})
- return {'retrieved':d.get('retrieved'),'items':items,'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'hosted':bool(os.getenv('PORT')),'auto':dict(auto_state)}
+  items.append({'id':k,'status':'오류' if k in errors else '부분 조회' if rows and len(valid)<len(rows) else '수신 완료' if valid else '미조회','detail':errors.get(k) or ('지역별 실패 '+str(len(failures))+'건: '+ '; '.join(sorted({str(x.get('region'))+' '+str(x.get('status')) for x in failures}))[:500] if failures else ''),'valid':len(valid),'total':len(rows),'date':valid[-1].get('date') if valid else None})
+ return {'retrieved':d.get('retrieved'),'items':items,'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'kosis':bool(os.getenv('KOSIS_KEY')),'hosted':bool(os.getenv('PORT')),'auto':dict(auto_state)}
 
 def scheduler():
  last_run=0
@@ -263,7 +292,7 @@ def scheduler():
    try:
     if os.getenv('ECOS_KEY') or os.getenv('DATA_GO_KR_KEY'):
      with collection_lock: d=collect_market()
-     auto_state['market']='완료' if not d.get('errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')) else '부분 조회 또는 오류'
+     auto_state['market']='완료' if not d.get('errors') and not d.get('national_errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')) else '부분 조회 또는 오류'
     else:auto_state['market']='인증키 등록 대기'
     with collection_lock: result=policy.collect()
     auto_state['policy']='기관별 결과 확인 필요 · '+str(len(result['items']))+'건 보관'
@@ -296,7 +325,7 @@ class Handler(SimpleHTTPRequestHandler):
 
  def do_GET(self):
   if self.path in ('/api/diagnostics','/api/attempt'):
-   body=json.dumps(health_report() if self.path=='/api/diagnostics' else latest_attempt(),ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body);return
+   body=json.dumps(health_report() if self.path=='/api/diagnostics' else display_attempt(),ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body);return
   if self.path=='/api/changes':
    body=json.dumps(changes(),ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body);return
   if self.path=='/health':
@@ -315,14 +344,14 @@ class Handler(SimpleHTTPRequestHandler):
    body=json.dumps(history()).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
   if self.path not in ('/api/market','/api/status','/','/index.html'):self.send_error(404);return
   if self.path=='/api/status':
-   body=json.dumps({'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'region':os.getenv('REGION_CODE','all'),'hosted':bool(os.getenv('PORT'))}).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
+   body=json.dumps({'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'region':os.getenv('REGION_CODE','all'),'kosis':bool(os.getenv('KOSIS_KEY')),'hosted':bool(os.getenv('PORT'))}).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
   if self.path!='/api/market':return super().do_GET()
   with collection_lock: out=collect_market()
   body=json.dumps(out,ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body)
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.2.9 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.3.0 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
