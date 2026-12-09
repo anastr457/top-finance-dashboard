@@ -12,7 +12,7 @@ def get(url,params=None):
   try:
    with urllib.request.urlopen(url,timeout=25) as r:return r.read()
   except (urllib.error.URLError,TimeoutError) as e:
-   if attempt or (isinstance(e,urllib.error.HTTPError) and e.code not in (429,500,502,503,504)):raise
+   if attempt or (isinstance(e,urllib.error.HTTPError) and e.code not in (500,502,503,504)):raise
    time.sleep(1)
 def ecos(key,code,item,start,end):
  url='https://ecos.bok.or.kr/api/StatisticSearch/'+ '/'.join([urllib.parse.quote(key,safe=''),'json','kr','1','100',code,'M',start,end,item])
@@ -102,6 +102,8 @@ def trade(key,month,kind,region):
   result.append({'cancel':cancel,'day':int(r.findtext('dealDay')),'price':price,'building_price':amount*3.305785/building if amount and building else None,'area':area,'building':building,'amount':amount,'district':DISTRICTS.get(region,'기존 화성시'),'locality':field('umdNm','umdName','legalDong') or '미제공','category':field('jimok','landType','buildingUse','buildingUsage') or '미제공','zone':field('landUse','landUseNm','useZone','landUseArea'), 'lot':field('jibun'), 'year':field('buildYear'), 'trade_type':field('dealingGbn'), 'share':field('shareDealingType'), 'fields':sorted({x.tag for x in r})})
  return result
 def diagnostic(e):
+ if isinstance(e,urllib.error.HTTPError) and e.code==429:return 'HTTP 429 · 요청 제한 · 해당 서비스 추가 호출 중단'
+ if isinstance(e,ValueError) and str(e)=='HTTP 429 이후 호출 중단':return str(e)
  if isinstance(e,urllib.error.HTTPError):return 'HTTP '+str(e.code)+' (인증·승인·서비스 주소 또는 서버 상태 확인)'
  if isinstance(e,urllib.error.URLError):return '네트워크 연결 실패 (인터넷·DNS·TLS 확인)'
  if isinstance(e,TimeoutError):return '응답 시간 초과'
@@ -141,13 +143,22 @@ def manual_national_counts():
 def national_counts(dates):
  import re
  result={}; errors={}
- key=os.getenv('KOSIS_KEY','')
+ key=os.getenv('KOSIS_KEY','').strip()
  for kind,table,items in [('land','DT_408_2006_S0070','13103130732'),('factory','DT_408_2006_S0010','13103114396')]:
   k='national_'+kind
   try:
    if not key:raise ValueError('KOSIS_KEY 미설정')
-   query={'orgId':'408','tblId':table,'itmId':items+'T1+'+items+'T2+','objL1':'ALL','objL2':'ALL' if kind=='factory' else '',**{'objL'+str(i):'' for i in range(3,9)},'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','newEstPrdCnt':'12','outputFields':'ORG_ID+TBL_ID+TBL_NM+OBJ_ID+NM+ITM_ID+ITM_NM+UNIT_NM+PRD_SE+PRD_DE+'}
+   query={'orgId':'408','tblId':table,'itmId':items+'T1','objL1':'ALL','objL2':'ALL' if kind=='factory' else '',**{'objL'+str(i):'' for i in range(3,9)},'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','newEstPrdCnt':'2'}
    rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
+   if kind=='factory' and ((isinstance(rows,dict) and str(rows.get('err'))=='31') or (isinstance(rows,list) and rows and str(rows[0].get('err'))=='31')):
+    rows=[]
+    for offset in range(1,7):
+     t=datetime.datetime.now(KST).date().replace(day=1)
+     m=(t.year*12+t.month-1-offset); period=f'{m//12}{m%12+1:02}'
+     q=dict(query);q.pop('newEstPrdCnt',None);q.update(startPrdDe=period,endPrdDe=period)
+     part=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',q))
+     if isinstance(part,list) and part and 'err' not in part[0]:rows.extend(part)
+     if len({r.get('PRD_DE') for r in rows})>=2:break
    if isinstance(rows,dict) or (isinstance(rows,list) and rows and isinstance(rows[0],dict) and 'err' in rows[0]):
     err=rows if isinstance(rows,dict) else rows[0]
     code=str(err.get('err',err.get('code','unknown')))
@@ -157,7 +168,7 @@ def national_counts(dates):
    clean={}
    def norm(v):return re.sub(r'\s+','',str(v or ''))
    for r in rows:
-    if str(r.get('TBL_ID'))!=table or norm(r.get('UNIT_NM'))!='필지':continue
+    if str(r.get('TBL_ID'))!=table or norm(r.get('UNIT_NM')) not in ('필지','필지(필지)') or str(r.get('ITM_ID'))!=items+'T1':continue
     if norm(r.get('C1_NM'))!='전국':continue
     if kind=='land':
      if norm(r.get('C2_NM')) not in ('','소계','합계','계'):continue
@@ -192,24 +203,27 @@ def collect_market():
    if not public:raise ValueError('DATA_GO_KR_KEY 미설정')
    data=[]
    selection=os.getenv('REGION_CODE','all'); codes=list(DISTRICTS) if selection=='all' else [selection]
-   for month in dates:
+   limited=False
+   for month in reversed(dates):
     rows=[]; details=[]; failed=False
     if month<'202602' and selection!='all':
      data.append({'date':month[:4]+'-'+month[4:],'count':None,'amount':None,'source':'구 신설 이전 · 구별 비교 불가','details':[]});continue
     for region in (['41590'] if month<'202602' else codes):
      try:
+      if limited:raise ValueError('HTTP 429 이후 호출 중단')
       part=trade(public,month,kind,region); rows.extend(r for r in part if not r['cancel'])
       for r in part: out.setdefault('observed',[]).append(dict(r,month=month[:4]+'-'+month[4:],kind=kind))
       details.append({'region':DISTRICTS.get(region,'기존 화성시'), 'code':region,'count':sum(not r['cancel'] for r in part),'status':'응답 수신' if part else '정상 응답 · 유효 거래 0건'})
       # Validated success code and totalCount=0 are legitimate zero responses.
      except Exception as e:
+      if isinstance(e,urllib.error.HTTPError) and e.code==429:limited=True
       failed=True;details.append({'region':DISTRICTS.get(region,'기존 화성시'),'code':region,'count':None,'status':diagnostic(e)})
     for row in rows:
      out['transactions'].append(dict(row,month=month[:4]+'-'+month[4:],kind=kind,partial=failed))
     bp=[r['building_price'] for r in rows if r['building_price'] is not None]
     prices=[r['price'] for r in rows if r['price'] is not None]
     data.append({'date':month[:4]+'-'+month[4:],'count':None if failed else len(rows),'amount':sum(r['amount'] for r in rows) if not failed and all(r['amount'] is not None for r in rows) else None,'price':statistics.median(prices) if prices and not failed else None,'price_samples':len(prices),'building_price':statistics.median(bp) if bp and not failed else None,'building_samples':len(bp),'source':'국토교통부 실거래 API (잠정 집계)','details':details})
-   out['series'][kind]=data
+   out['series'][kind]=sorted(data,key=lambda r:r['date'])
   except Exception as e:out['errors'][kind]=diagnostic(e)
  national, national_errors=national_counts(dates);out['series'].update(national);out['national_errors']=national_errors
  try:
@@ -287,7 +301,7 @@ def scheduler():
  last_run=0
  while True:
   now=datetime.datetime.now(KST); day=now.date().isoformat()
-  if auto_state['last_attempt']!=day or (auto_state['market']=='부분 조회 또는 오류' and time.monotonic()-last_run>=1800):
+  if auto_state['last_attempt']!=day:
    auto_state.update(running=True,last_attempt=day)
    try:
     if os.getenv('ECOS_KEY') or os.getenv('DATA_GO_KR_KEY'):
@@ -351,7 +365,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.3.0 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.3.1 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
