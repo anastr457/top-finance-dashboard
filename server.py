@@ -134,32 +134,32 @@ def manual_national_counts():
  except (ValueError,TypeError,KeyError,AttributeError):return {}
 
 def national_counts(dates):
- # KOSIS parameter-based API. Exact table/item/classification must be configured from official metadata.
  import re
- result=manual_national_counts(); errors={}
+ result={}; errors={}
  key=os.getenv('KOSIS_KEY','')
- for kind in ('land','factory'):
+ for kind,table,items in [('land','DT_408_2006_S0070','13103130732'),('factory','DT_408_2006_S0010','13103114396')]:
   k='national_'+kind
   try:
    if not key:raise ValueError('KOSIS_KEY 미설정')
-   cfg=json.loads(os.getenv('KOSIS_'+kind.upper()+'_JSON','{}'))
-   params=cfg['params']; expected=cfg['match']; source=cfg['source']
-   if not all(params.get(x) for x in ('orgId','tblId','itmId','objL1')) or not all(expected.get(x) for x in ('TBL_ID','ITM_ID','C1')):raise ValueError('통계표·항목·전국 분류 설정 필요')
-   if str(expected['TBL_ID'])!=str(params['tblId']):raise ValueError('통계표 불일치')
-   query={**params,'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','startPrdDe':dates[0],'endPrdDe':dates[-2]}
+   query={'orgId':'408','tblId':table,'itmId':items+'T1+'+items+'T2+','objL1':'ALL','objL2':'ALL' if kind=='factory' else '',**{'objL'+str(i):'' for i in range(3,9)},'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','newEstPrdCnt':'12','outputFields':'ORG_ID+TBL_ID+TBL_NM+OBJ_ID+NM+ITM_ID+ITM_NM+UNIT_NM+PRD_SE+PRD_DE+'}
    rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
    if not isinstance(rows,list):raise ValueError('KOSIS 응답 오류')
    clean={}
+   def norm(v):return re.sub(r'\s+','',str(v or ''))
    for r in rows:
-    if not all(str(r.get(f))==str(v) for f,v in expected.items()):continue
-    if r.get('UNIT_NM')!='건':raise ValueError('단위 불일치: 건 필요')
-    t=str(r.get('PRD_DE','')); v=str(r.get('DT','')).replace(',','')
-    if t not in dates[:-1] or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
-    if t in clean:raise ValueError('중복 분류: 상세 분류 조건 필요')
-    clean[t]={'date':t[:4]+'-'+t[4:],'count':int(v.split('.')[0]),'source':str(source)[:250]+' · KOSIS '+str(params['tblId']),'comparable':False}
-   if not clean:raise ValueError('공표 자료 없음')
-   merged={r['date']:r for r in result.get(k,[])};merged.update({r['date']:r for r in clean.values()});result[k]=[merged[t] for t in sorted(merged)]
-  except (ValueError,KeyError,TypeError) as e:errors[k]=str(e)[:100] if isinstance(e,ValueError) else 'KOSIS 통계표 설정 필요'
+    if str(r.get('TBL_ID'))!=table or norm(r.get('UNIT_NM'))!='필지':continue
+    if norm(r.get('C1_NM'))!='전국':continue
+    if kind=='land':
+     if norm(r.get('C2_NM')) not in ('','소계','합계','계'):continue
+    else:
+     if norm(r.get('C2_NM')) not in ('소계','합계','계') or norm(r.get('C3_NM'))!='건물용도' or norm(r.get('C4_NM'))!='공업용' or norm(r.get('C5_NM')) not in ('소계','합계','계'):continue
+    t=str(r.get('PRD_DE',''));v=str(r.get('DT','')).replace(',','')
+    if not re.fullmatch(r'\d{4}(0[1-9]|1[0-2])',t) or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
+    if t in clean:raise ValueError('중복 분류: 전국 소계 확인 필요')
+    clean[t]={'date':t[:4]+'-'+t[4:],'count':int(v.split('.')[0]),'unit':'필지','source':'한국부동산원 · KOSIS '+table+(' · 매매' if kind=='land' else ' · 전체 거래(매매 외 포함 가능)'),'comparable':False}
+   if not clean:raise ValueError('전국 분류 또는 필지 단위 응답 확인 필요')
+   result[k]=[clean[t] for t in sorted(clean)]
+  except ValueError as e:errors[k]=str(e)[:100]
   except Exception as e:errors[k]=diagnostic(e)
  return result,errors
 
@@ -322,7 +322,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.2.8 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.2.9 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
