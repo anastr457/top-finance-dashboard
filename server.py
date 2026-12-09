@@ -322,7 +322,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.2.6 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.2.7 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
