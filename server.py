@@ -36,7 +36,7 @@ def finance_extra(key, now, start):
    try:
     matches=[r for r in meta if norm(r.get('ITEM_NAME')) in aliases and r.get('CYCLE')==cycle and r.get('UNIT_NAME')=='%']
     if len(matches)!=1:raise ValueError('통계 항목 불일치: '+label)
-    item=matches[0]; ic=item['ITEM_CODE']; a=(now-datetime.timedelta(days=90)).strftime('%Y%m%d') if cycle=='D' else start; b=now.strftime('%Y%m%d' if cycle=='D' else '%Y%m')
+    item=matches[0]; ic=item['ITEM_CODE']; a=(now-datetime.timedelta(days=365)).strftime('%Y%m%d') if cycle=='D' else start; b=now.strftime('%Y%m%d' if cycle=='D' else '%Y%m')
     block=api('StatisticSearch',1,1000,code,cycle,a,b,ic); rows=block['row']
     if int(block.get('list_total_count',len(rows)))>len(rows):raise ValueError('페이지 누락')
     clean=[]
@@ -104,9 +104,9 @@ KST=datetime.timezone(datetime.timedelta(hours=9))
 auto_state={'running':False,'last_attempt':None,'market':'대기','policy':'대기'}
 def collect_market():
  out={'series':{},'errors':{},'transactions':[],'retrieved':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).isoformat(),'region':('화성시 4개 구 통합' if os.getenv('REGION_CODE','all')=='all' else DISTRICTS[os.getenv('REGION_CODE')])+' (API 관할 검증 필요)' }
- now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date(); months=[(now.year+(now.month-1-i)//12,(now.month-1-i)%12+1) for i in range(int(os.getenv("MARKET_MONTHS","6")),-1,-1)]; dates=[f'{y}{m:02}' for y,m in months]
+ now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date(); months=[(now.year+(now.month-1-i)//12,(now.month-1-i)%12+1) for i in range(int(os.getenv("MARKET_MONTHS","12")),-1,-1)]; dates=[f'{y}{m:02}' for y,m in months]
  key=os.getenv('ECOS_KEY',''); public=os.getenv('DATA_GO_KR_KEY','')
- for name,code,item in [('base','722Y001','0101000'),('loan','121Y006','BECBLA02')]:
+ for name,code,item in [('base','722Y001','0101000'),]:
   try:
    if not key:raise ValueError('ECOS_KEY 미설정')
    out['series'][name]=ecos(key,code,item,dates[0],dates[-1])
@@ -114,6 +114,8 @@ def collect_market():
  if key:
   extra,extra_errors=finance_extra(key,now,dates[0]);out['series'].update(extra);out['finance_errors']=extra_errors
  else:out['finance_errors']={k:'ECOS_KEY 미설정' for k in ('bond3','bond10','sme','corporate')}
+ if out['series'].get('corporate'):out['series']['loan']=out['series']['corporate']
+ else:out['errors']['loan']=out['finance_errors'].get('corporate','통계 항목 불일치')
  for kind in ['land','factory']:
   try:
    if not public:raise ValueError('DATA_GO_KR_KEY 미설정')
@@ -178,10 +180,10 @@ def latest():
 def scheduler():
  while True:
   now=datetime.datetime.now(KST); day=now.date().isoformat()
-  if now.hour>=8 and auto_state['last_attempt']!=day:
+  if auto_state['last_attempt']!=day:
    auto_state.update(running=True,last_attempt=day)
    try:
-    if os.getenv('ECOS_KEY') and os.getenv('DATA_GO_KR_KEY'):
+    if os.getenv('ECOS_KEY') or os.getenv('DATA_GO_KR_KEY'):
      with collection_lock: d=collect_market()
      auto_state['market']='완료' if not d.get('errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')) else '부분 조회 또는 오류'
     else:auto_state['market']='인증키 등록 대기'
@@ -233,14 +235,14 @@ class Handler(SimpleHTTPRequestHandler):
    body=json.dumps(history()).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
   if self.path not in ('/api/market','/api/status','/','/index.html'):self.send_error(404);return
   if self.path=='/api/status':
-   body=json.dumps({'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'region':os.getenv('REGION_CODE','all')}).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
+   body=json.dumps({'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'region':os.getenv('REGION_CODE','all'),'hosted':bool(os.getenv('PORT'))}).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
   if self.path!='/api/market':return super().do_GET()
   with collection_lock: out=collect_market()
   body=json.dumps(out,ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body)
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V4.9 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.0 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()

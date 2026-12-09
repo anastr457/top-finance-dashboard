@@ -4,13 +4,3 @@ services:
     runtime: python
     buildCommand: python -m py_compile server.py policy.py
     startCommand: python server.py
-    healthCheckPath: /health
-    envVars:
-      - key: ECOS_KEY
-        sync: false
-      - key: DATA_GO_KR_KEY
-        sync: false
-      - key: REGION_CODE
-        value: all
-      - key: MARKET_MONTHS
-        value: '6'
