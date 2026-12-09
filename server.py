@@ -20,7 +20,7 @@ def finance_extra(key, now, start):
  import math,re
  result={}; errors={}
  def norm(x):return re.sub(r'[^가-힣a-zA-Z0-9]','',str(x)).lower()
- def unit_ok(x):return str(x).strip() in ('%','％','퍼센트')
+ def unit_ok(x):return norm(str(x).replace('％','%')) in ('','연','연리','퍼센트','연퍼센트','연리퍼센트') and bool(x) and ('%' in str(x) or '％' in str(x) or '퍼센트' in str(x))
  def cycle_ok(x,cycle):return cycle in re.split(r'[^A-Z]+',str(x).upper())
  def name_ok(x,aliases):return norm(x) in aliases
  def api(service,*parts):
@@ -116,7 +116,7 @@ import threading,time
 collection_lock=threading.Lock()
 KST=datetime.timezone(datetime.timedelta(hours=9))
 auto_state={'running':False,'last_attempt':None,'market':'대기','policy':'대기'}
-def national_counts():
+def manual_national_counts():
  # Operator supplies verified official monthly contract-count totals; never infer from local data.
  raw=os.getenv('NATIONAL_COUNTS_JSON','')
  if not raw:return {}
@@ -132,6 +132,36 @@ def national_counts():
    result[k]=sorted(rows,key=lambda r:r['date'])
   return result
  except (ValueError,TypeError,KeyError,AttributeError):return {}
+
+def national_counts(dates):
+ # KOSIS parameter-based API. Exact table/item/classification must be configured from official metadata.
+ import re
+ result=manual_national_counts(); errors={}
+ key=os.getenv('KOSIS_KEY','')
+ for kind in ('land','factory'):
+  k='national_'+kind
+  try:
+   if not key:raise ValueError('KOSIS_KEY 미설정')
+   cfg=json.loads(os.getenv('KOSIS_'+kind.upper()+'_JSON','{}'))
+   params=cfg['params']; expected=cfg['match']; source=cfg['source']
+   if not all(params.get(x) for x in ('orgId','tblId','itmId','objL1')) or not all(expected.get(x) for x in ('TBL_ID','ITM_ID','C1')):raise ValueError('통계표·항목·전국 분류 설정 필요')
+   if str(expected['TBL_ID'])!=str(params['tblId']):raise ValueError('통계표 불일치')
+   query={**params,'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','startPrdDe':dates[-4],'endPrdDe':dates[-3]}
+   rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
+   if not isinstance(rows,list):raise ValueError('KOSIS 응답 오류')
+   clean={}
+   for r in rows:
+    if not all(str(r.get(f))==str(v) for f,v in expected.items()):continue
+    if r.get('UNIT_NM')!='건':raise ValueError('단위 불일치: 건 필요')
+    t=str(r.get('PRD_DE','')); v=str(r.get('DT','')).replace(',','')
+    if t not in dates[-4:-2] or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
+    if t in clean:raise ValueError('중복 분류: 상세 분류 조건 필요')
+    clean[t]={'date':t[:4]+'-'+t[4:],'count':int(v.split('.')[0]),'source':str(source)[:250]+' · KOSIS '+str(params['tblId']),'comparable':False}
+   if len(clean)!=2:raise ValueError('비교월 자료 부족')
+   result[k]=[clean[t] for t in sorted(clean)]
+  except (ValueError,KeyError,TypeError) as e:errors[k]=str(e)[:100] if isinstance(e,ValueError) else 'KOSIS 통계표 설정 필요'
+  except Exception as e:errors[k]=diagnostic(e)
+ return result,errors
 
 def collect_market():
  out={'series':{},'errors':{},'transactions':[],'retrieved':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).isoformat(),'region':('화성시 4개 구 통합' if os.getenv('REGION_CODE','all')=='all' else DISTRICTS[os.getenv('REGION_CODE')])+' (API 관할 검증 필요)' }
@@ -171,7 +201,7 @@ def collect_market():
     data.append({'date':month[:4]+'-'+month[4:],'count':None if failed else len(rows),'amount':sum(r['amount'] for r in rows) if not failed and all(r['amount'] is not None for r in rows) else None,'price':statistics.median(prices) if prices and not failed else None,'price_samples':len(prices),'building_price':statistics.median(bp) if bp and not failed else None,'building_samples':len(bp),'source':'국토교통부 실거래 API (잠정 집계)','details':details})
    out['series'][kind]=data
   except Exception as e:out['errors'][kind]=diagnostic(e)
- out['series'].update(national_counts())
+ national, national_errors=national_counts(dates);out['series'].update(national);out['national_errors']=national_errors
  try:
   track(out)
   archive(out)
@@ -292,7 +322,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.2.5 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.2.6 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
