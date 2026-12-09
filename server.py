@@ -177,10 +177,26 @@ def latest():
    if not d.get('errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')):return d
  return None
 
+def latest_attempt():
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('CREATE TABLE IF NOT EXISTS snapshots (stamp TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+  row=db.execute('SELECT payload FROM snapshots ORDER BY stamp DESC LIMIT 1').fetchone()
+  return json.loads(row[0]) if row else None
+
+def health_report():
+ d=latest_attempt() or {}; series=d.get('series',{}); errors={**d.get('errors',{}),**d.get('finance_errors',{})}
+ items=[]
+ for k in ('base','loan','bond3','bond10','sme','corporate','land','factory'):
+  rows=series.get(k,[]); valid=[r for r in rows if r.get('count' if k in ('land','factory') else 'value') is not None]
+  failures=[x for r in rows for x in r.get('details',[]) if x.get('count') is None]
+  items.append({'id':k,'status':'오류' if k in errors else '부분 조회' if rows and len(valid)<len(rows) else '수신 완료' if valid else '미조회','detail':errors.get(k) or ('지역별 실패 '+str(len(failures))+'건' if failures else ''),'valid':len(valid),'total':len(rows),'date':valid[-1].get('date') if valid else None})
+ return {'retrieved':d.get('retrieved'),'items':items,'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'hosted':bool(os.getenv('PORT')),'auto':dict(auto_state)}
+
 def scheduler():
+ last_run=0
  while True:
   now=datetime.datetime.now(KST); day=now.date().isoformat()
-  if auto_state['last_attempt']!=day:
+  if auto_state['last_attempt']!=day or (auto_state['market']=='부분 조회 또는 오류' and time.monotonic()-last_run>=1800):
    auto_state.update(running=True,last_attempt=day)
    try:
     if os.getenv('ECOS_KEY') or os.getenv('DATA_GO_KR_KEY'):
@@ -190,7 +206,7 @@ def scheduler():
     with collection_lock: result=policy.collect()
     auto_state['policy']='기관별 결과 확인 필요 · '+str(len(result['items']))+'건 보관'
    except Exception as e:auto_state['policy']='수집 오류: '+type(e).__name__
-   finally:auto_state['running']=False
+   finally:auto_state['running']=False;last_run=time.monotonic()
   time.sleep(30)
 
 class Handler(SimpleHTTPRequestHandler):
@@ -217,6 +233,8 @@ class Handler(SimpleHTTPRequestHandler):
   except Exception:self.send_error(400)
 
  def do_GET(self):
+  if self.path in ('/api/diagnostics','/api/attempt'):
+   body=json.dumps(health_report() if self.path=='/api/diagnostics' else latest_attempt(),ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body);return
   if self.path=='/api/changes':
    body=json.dumps(changes(),ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body);return
   if self.path=='/health':
@@ -242,7 +260,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.0 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.2.3 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
