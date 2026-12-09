@@ -1,0 +1,207 @@
+import os,json,sqlite3,socket,ssl,urllib.error,urllib.request,urllib.parse,xml.etree.ElementTree as ET,statistics,datetime,calendar
+from http.server import ThreadingHTTPServer,SimpleHTTPRequestHandler
+from pathlib import Path
+import policy
+os.chdir(Path(__file__).parent)
+if os.getenv('DATA_DIR'):
+ Path(os.environ['DATA_DIR']).mkdir(parents=True,exist_ok=True)
+ os.chdir(os.environ['DATA_DIR'])
+def get(url,params=None):
+ if params:url+='?'+urllib.parse.urlencode(params)
+ with urllib.request.urlopen(url,timeout=25) as r:return r.read()
+def ecos(key,code,item,start,end):
+ url='https://ecos.bok.or.kr/api/StatisticSearch/'+ '/'.join([urllib.parse.quote(key,safe=''),'json','kr','1','100',code,'M',start,end,item])
+ obj=json.loads(get(url)); rows=obj.get('StatisticSearch',{}).get('row',[])
+ if not rows:raise ValueError('ECOS 응답 코드: '+str(obj.get('RESULT',{}).get('CODE','없음')))
+ if any(r.get('ITEM_CODE1')!=item for r in rows):raise ValueError('통계 항목 불일치')
+ return [{'date':r['TIME'][:4]+'-'+r['TIME'][4:6], 'value':float(r['DATA_VALUE']), 'source':'한국은행 ECOS '+code+'/'+item} for r in rows]
+DISTRICTS={"41591":"만세구","41593":"효행구","41595":"병점구","41597":"동탄구"}
+def trade(key,month,kind,region):
+ service='RTMSDataSvcLandTrade' if kind=='land' else 'RTMSDataSvcInduTrade'; operation='getRTMSDataSvcLandTrade' if kind=='land' else 'getRTMSDataSvcInduTrade'
+ url='https://apis.data.go.kr/1613000/'+service+'/'+operation
+ rows=[]; page=1
+ while True:
+  root=ET.fromstring(get(url,{'serviceKey':key,'LAWD_CD':region,'DEAL_YMD':month,'pageNo':page,'numOfRows':1000}))
+  if root.findtext('.//resultCode') not in ('00','000','0'):raise ValueError('실거래 API 응답 코드: '+str(root.findtext('.//resultCode') or root.findtext('.//returnReasonCode') or '없음'))
+  total=int(root.findtext('.//totalCount')); items=root.findall('.//item');rows.extend(items)
+  if len(rows)>total:raise ValueError('페이지 누락 또는 중복')
+  if len(rows)==total:break
+  if not items:raise ValueError('페이지 누락')
+  page+=1
+  if page>100:raise ValueError('조회 한도 초과')
+ result=[]
+ for r in rows:
+  cancel=(r.findtext('cdealDay') or r.findtext('cancelDealDay') or '').strip()
+  if cancel in ('-',):cancel=''
+  # 공장·창고 서비스 전체 집계 (용도별 분류는 명세 검증 후 적용)
+  def field(*names):
+   return next((r.findtext(n).strip() for n in names if r.findtext(n) and r.findtext(n).strip() not in ('','-')), '')
+  def num(*names):
+   try:
+    v=float(field(*names).replace(',',''));return v if v>0 else None
+   except ValueError:return None
+  area=num('dealArea','landAr') if kind=='land' else num('landArea','landAr','plottageAr')
+  building=num('buildingAr','buildingArea','totalFloorAr','floorArea') if kind=='factory' else None
+  amount=num('dealAmount')
+  price=amount*3.305785/area if amount and area else None
+  result.append({'cancel':cancel,'day':int(r.findtext('dealDay')),'price':price,'building_price':amount*3.305785/building if amount and building else None,'area':area,'building':building,'amount':amount,'district':DISTRICTS.get(region,'기존 화성시'),'locality':field('umdNm','umdName','legalDong') or '미제공','category':field('jimok','landType','buildingUse','buildingUsage') or '미제공','zone':field('landUse','landUseNm','useZone','landUseArea'), 'lot':field('jibun'), 'year':field('buildYear'), 'trade_type':field('dealingGbn'), 'share':field('shareDealingType'), 'fields':sorted({x.tag for x in r})})
+ return result
+def diagnostic(e):
+ if isinstance(e,urllib.error.HTTPError):return 'HTTP '+str(e.code)+' (인증·승인·서비스 주소 또는 서버 상태 확인)'
+ if isinstance(e,urllib.error.URLError):return '네트워크 연결 실패 (인터넷·DNS·TLS 확인)'
+ if isinstance(e,TimeoutError):return '응답 시간 초과'
+ if isinstance(e,ET.ParseError):return 'XML 응답 형식 오류'
+ if isinstance(e,json.JSONDecodeError):return 'JSON 응답 형식 오류'
+ if isinstance(e,ValueError) and str(e).startswith(('ECOS_KEY 미설정','DATA_GO_KR_KEY 미설정','ECOS 응답 코드:','실거래 API 응답 코드:','통계 항목 불일치','페이지 누락','조회 한도 초과')):return str(e)[:100]
+ return '응답 처리 실패: '+type(e).__name__
+def archive(out):
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('CREATE TABLE IF NOT EXISTS snapshots (stamp TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+  db.execute('INSERT OR REPLACE INTO snapshots VALUES (?,?)',(out['retrieved'],json.dumps(out,ensure_ascii=False)))
+def history():
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('CREATE TABLE IF NOT EXISTS snapshots (stamp TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+  return [r[0] for r in db.execute('SELECT stamp FROM snapshots ORDER BY stamp DESC LIMIT 365')]
+import threading,time
+collection_lock=threading.Lock()
+KST=datetime.timezone(datetime.timedelta(hours=9))
+auto_state={'running':False,'last_attempt':None,'market':'대기','policy':'대기'}
+def collect_market():
+ out={'series':{},'errors':{},'transactions':[],'retrieved':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).isoformat(),'region':('화성시 4개 구 통합' if os.getenv('REGION_CODE','all')=='all' else DISTRICTS[os.getenv('REGION_CODE')])+' (API 관할 검증 필요)' }
+ now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date(); months=[(now.year+(now.month-1-i)//12,(now.month-1-i)%12+1) for i in range(int(os.getenv("MARKET_MONTHS","6")),-1,-1)]; dates=[f'{y}{m:02}' for y,m in months]
+ key=os.getenv('ECOS_KEY',''); public=os.getenv('DATA_GO_KR_KEY','')
+ for name,code,item in [('base','722Y001','0101000'),('loan','121Y006','BECBLA02')]:
+  try:
+   if not key:raise ValueError('ECOS_KEY 미설정')
+   out['series'][name]=ecos(key,code,item,dates[0],dates[-1])
+  except Exception as e:out['errors'][name]=diagnostic(e)
+ for kind in ['land','factory']:
+  try:
+   if not public:raise ValueError('DATA_GO_KR_KEY 미설정')
+   data=[]
+   selection=os.getenv('REGION_CODE','all'); codes=list(DISTRICTS) if selection=='all' else [selection]
+   for month in dates:
+    rows=[]; details=[]; failed=False
+    if month<'202602' and selection!='all':
+     data.append({'date':month[:4]+'-'+month[4:],'count':None,'amount':None,'source':'구 신설 이전 · 구별 비교 불가','details':[]});continue
+    for region in (['41590'] if month<'202602' else codes):
+     try:
+      part=trade(public,month,kind,region); rows.extend(r for r in part if not r['cancel'])
+      for r in part: out.setdefault('observed',[]).append(dict(r,month=month[:4]+'-'+month[4:],kind=kind))
+      details.append({'region':DISTRICTS.get(region,'기존 화성시'), 'code':region,'count':sum(not r['cancel'] for r in part),'status':'응답 수신' if part else '정상 응답 · 유효 거래 0건'})
+      # Validated success code and totalCount=0 are legitimate zero responses.
+     except Exception as e:
+      failed=True;details.append({'region':DISTRICTS.get(region,'기존 화성시'),'code':region,'count':None,'status':diagnostic(e)})
+    for row in rows:
+     out['transactions'].append(dict(row,month=month[:4]+'-'+month[4:],kind=kind,partial=failed))
+    bp=[r['building_price'] for r in rows if r['building_price'] is not None]
+    prices=[r['price'] for r in rows if r['price'] is not None]
+    data.append({'date':month[:4]+'-'+month[4:],'count':None if failed else len(rows),'amount':sum(r['amount'] for r in rows) if not failed and all(r['amount'] is not None for r in rows) else None,'price':statistics.median(prices) if prices and not failed else None,'price_samples':len(prices),'building_price':statistics.median(bp) if bp and not failed else None,'building_samples':len(bp),'source':'국토교통부 실거래 API (잠정 집계)','details':details})
+   out['series'][kind]=data
+  except Exception as e:out['errors'][kind]=diagnostic(e)
+ try:
+  track(out)
+  archive(out)
+ except Exception:out['archive_error']='로컬 저장 실패'
+ return out
+
+def track(out):
+ import hashlib,collections
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, payload TEXT, first_seen TEXT, cancelled TEXT)')
+  db.execute('CREATE TABLE IF NOT EXISTS coverage (scope TEXT PRIMARY KEY)')
+  db.execute('CREATE TABLE IF NOT EXISTS events (stamp TEXT, kind TEXT, payload TEXT)')
+  groups=collections.defaultdict(list)
+  for r in out.get('observed',[]):groups[(r['kind'],r['month'],r['district'])].append(r)
+  for (kind,month,district),rows in groups.items():
+   scope='|'.join((kind,month,district)); baseline=db.execute('SELECT 1 FROM coverage WHERE scope=?',(scope,)).fetchone()
+   counts=collections.Counter()
+   for r in sorted(rows,key=lambda r:bool(r.get('cancel'))):
+    identity=json.dumps([r.get(k) for k in ('kind','month','district','day','locality','lot','category','area','building','amount','share','trade_type')],ensure_ascii=False)
+    counts[identity]+=1; key=hashlib.sha256((identity+'|'+str(counts[identity])).encode()).hexdigest()
+    old=db.execute('SELECT cancelled FROM observations WHERE id=?',(key,)).fetchone(); cancel=r.get('cancel',''); payload=json.dumps(r,ensure_ascii=False)
+    event='해제 표시 최초 확인' if cancel and (not old or not old[0]) else '새로 발견된 거래 후보' if baseline and not old and not cancel else None
+    if event:db.execute('INSERT INTO events VALUES (?,?,?)',(out['retrieved'],event,payload))
+    db.execute('INSERT INTO observations VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,cancelled=excluded.cancelled',(key,payload,out['retrieved'],cancel))
+   db.execute('INSERT OR IGNORE INTO coverage VALUES (?)',(scope,))
+def changes():
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('CREATE TABLE IF NOT EXISTS events (stamp TEXT, kind TEXT, payload TEXT)')
+  return [dict(json.loads(p),seen=t,event=k) for t,k,p in db.execute('SELECT stamp,kind,payload FROM events ORDER BY stamp DESC LIMIT 200')]
+def latest():
+ with sqlite3.connect('market_history.sqlite3') as db:
+  db.execute('CREATE TABLE IF NOT EXISTS snapshots (stamp TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+  for (payload,) in db.execute('SELECT payload FROM snapshots ORDER BY stamp DESC'):
+   d=json.loads(payload)
+   if not d.get('errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')):return d
+ return None
+
+def scheduler():
+ while True:
+  now=datetime.datetime.now(KST); day=now.date().isoformat()
+  if now.hour>=8 and auto_state['last_attempt']!=day:
+   auto_state.update(running=True,last_attempt=day)
+   try:
+    if os.getenv('ECOS_KEY') and os.getenv('DATA_GO_KR_KEY'):
+     with collection_lock: d=collect_market()
+     auto_state['market']='완료' if not d.get('errors') and all(d.get('series',{}).get(k) and all(r.get('count') is not None for r in d['series'][k]) for k in ('land','factory')) else '부분 조회 또는 오류'
+    else:auto_state['market']='인증키 등록 대기'
+    with collection_lock: result=policy.collect()
+    auto_state['policy']='기관별 결과 확인 필요 · '+str(len(result['items']))+'건 보관'
+   except Exception as e:auto_state['policy']='수집 오류: '+type(e).__name__
+   finally:auto_state['running']=False
+  time.sleep(30)
+
+class Handler(SimpleHTTPRequestHandler):
+ def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(Path(__file__).resolve().parent),**kwargs)
+ def log_message(self,*args): pass
+ def end_headers(self):
+  self.send_header("Cache-Control","no-store")
+  super().end_headers()
+ def do_POST(self):
+  if os.getenv('PORT') or self.path!='/api/config' or self.headers.get('Origin')!='http://127.0.0.1:8769':self.send_error(403);return
+  try:
+   n=int(self.headers.get('Content-Length','0'))
+   if not 0<n<4096:raise ValueError()
+   d=json.loads(self.rfile.read(n)); region=d.get('region','all')
+   if region not in ('all',*DISTRICTS):raise ValueError()
+   for field,env in [('ecos','ECOS_KEY'),('public','DATA_GO_KR_KEY')]:
+    if d.get(field):os.environ[env]=urllib.parse.unquote(d[field].strip())
+   os.environ['REGION_CODE']=region
+   months=int(d.get('months',6))
+   if months not in (3,6,12):raise ValueError()
+   os.environ['MARKET_MONTHS']=str(months)
+   if auto_state['market']=='인증키 등록 대기':auto_state['last_attempt']=None
+   self.send_response(200);self.end_headers();self.wfile.write(b'OK')
+  except Exception:self.send_error(400)
+
+ def do_GET(self):
+  if self.path=='/api/changes':
+   body=json.dumps(changes(),ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body);return
+  if self.path=='/health':
+   self.send_response(200);self.end_headers();self.wfile.write(b'OK');return
+  if os.getenv('PORT') and self.path in ('/api/market','/api/policy'):
+   self.send_error(403,'Hosted mode uses scheduled collection');return
+  if self.path in ('/api/latest','/api/auto'):
+   body=json.dumps(latest() if self.path=='/api/latest' else auto_state,ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body);return
+  if self.path in ('/api/policy','/api/policy/saved'):
+   try:
+    with collection_lock: result=policy.collect() if self.path=='/api/policy' else {'items':policy.saved(),'statuses':[]}
+    body=json.dumps(result,ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body)
+   except Exception:self.send_error(500)
+   return
+  if self.path=='/api/history':
+   body=json.dumps(history()).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
+  if self.path not in ('/api/market','/api/status','/','/index.html'):self.send_error(404);return
+  if self.path=='/api/status':
+   body=json.dumps({'ecos':bool(os.getenv('ECOS_KEY')),'public':bool(os.getenv('DATA_GO_KR_KEY')),'region':os.getenv('REGION_CODE','all')}).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body);return
+  if self.path!='/api/market':return super().do_GET()
+  with collection_lock: out=collect_market()
+  body=json.dumps(out,ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(body)
+if __name__=='__main__':
+ port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
+ import webbrowser, threading
+ print('TOP Finance V4.4 | http://127.0.0.1:8769',flush=True)
+ if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
+ threading.Thread(target=scheduler,daemon=True).start()
+ server.serve_forever()
