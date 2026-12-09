@@ -146,7 +146,7 @@ def national_counts(dates):
    params=cfg['params']; expected=cfg['match']; source=cfg['source']
    if not all(params.get(x) for x in ('orgId','tblId','itmId','objL1')) or not all(expected.get(x) for x in ('TBL_ID','ITM_ID','C1')):raise ValueError('통계표·항목·전국 분류 설정 필요')
    if str(expected['TBL_ID'])!=str(params['tblId']):raise ValueError('통계표 불일치')
-   query={**params,'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','startPrdDe':dates[-4],'endPrdDe':dates[-3]}
+   query={**params,'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','startPrdDe':dates[0],'endPrdDe':dates[-2]}
    rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
    if not isinstance(rows,list):raise ValueError('KOSIS 응답 오류')
    clean={}
@@ -154,11 +154,11 @@ def national_counts(dates):
     if not all(str(r.get(f))==str(v) for f,v in expected.items()):continue
     if r.get('UNIT_NM')!='건':raise ValueError('단위 불일치: 건 필요')
     t=str(r.get('PRD_DE','')); v=str(r.get('DT','')).replace(',','')
-    if t not in dates[-4:-2] or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
+    if t not in dates[:-1] or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
     if t in clean:raise ValueError('중복 분류: 상세 분류 조건 필요')
     clean[t]={'date':t[:4]+'-'+t[4:],'count':int(v.split('.')[0]),'source':str(source)[:250]+' · KOSIS '+str(params['tblId']),'comparable':False}
-   if len(clean)!=2:raise ValueError('비교월 자료 부족')
-   result[k]=[clean[t] for t in sorted(clean)]
+   if not clean:raise ValueError('공표 자료 없음')
+   merged={r['date']:r for r in result.get(k,[])};merged.update({r['date']:r for r in clean.values()});result[k]=[merged[t] for t in sorted(merged)]
   except (ValueError,KeyError,TypeError) as e:errors[k]=str(e)[:100] if isinstance(e,ValueError) else 'KOSIS 통계표 설정 필요'
   except Exception as e:errors[k]=diagnostic(e)
  return result,errors
