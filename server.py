@@ -20,12 +20,15 @@ def finance_extra(key, now, start):
  import math,re
  result={}; errors={}
  def norm(x):return re.sub(r'[^가-힣a-zA-Z0-9]','',str(x)).lower()
+ def unit_ok(x):return str(x).strip() in ('%','％','퍼센트')
+ def cycle_ok(x,cycle):return cycle in re.split(r'[^A-Z]+',str(x).upper())
+ def name_ok(x,aliases):return norm(x) in aliases
  def api(service,*parts):
   url='https://ecos.bok.or.kr/api/'+service+'/'+ '/'.join(urllib.parse.quote(str(x),safe='') for x in [key,'json','kr',*parts])
   obj=json.loads(get(url)); block=obj.get(service,{})
   if not block.get('row'):raise ValueError('ECOS 응답 코드: '+str(obj.get('RESULT',{}).get('CODE','없음')))
   return block
- for code,cycle,specs in [('817Y002','D', [('bond3','국고채 3년', ['국고채3년','국고채3년물']),('bond10','국고채 10년',['국고채10년','국고채10년물'])]),('121Y006','M',[('sme','중소기업 대출금리',['중소기업대출','중소기업대출금리']),('corporate','기업 대출금리',['기업대출','기업대출금리'])])]:
+ for code,cycle,specs in [('817Y002','D', [('bond3','국고채 3년', ['국고채3년','국고채3년물','국고채권3년','국고채권3년물']),('bond10','국고채 10년',['국고채10년','국고채10년물','국고채권10년','국고채권10년물'])]),('121Y006','M',[('sme','중소기업 대출금리',['중소기업대출','중소기업대출금리','중소기업']),('corporate','기업 대출금리',['기업대출','기업대출금리','기업','기업대출전체'])])]:
   try:
    block=api('StatisticItemList',1,1000,code); meta=block['row']
    if int(block.get('list_total_count',len(meta)))>len(meta):raise ValueError('메타데이터 페이지 누락')
@@ -34,14 +37,16 @@ def finance_extra(key, now, start):
    continue
   for name,label,aliases in specs:
    try:
-    matches=[r for r in meta if norm(r.get('ITEM_NAME')) in aliases and r.get('CYCLE')==cycle and r.get('UNIT_NAME')=='%']
-    if len(matches)!=1:raise ValueError('통계 항목 불일치: '+label)
+    matches=[r for r in meta if name_ok(r.get('ITEM_NAME'),aliases) and cycle_ok(r.get('CYCLE'),cycle) and (unit_ok(r.get('UNIT_NAME')) or not r.get('UNIT_NAME'))]
+    if len(matches)!=1:
+     candidates=[str(r.get('ITEM_NAME',''))+' / '+str(r.get('CYCLE',''))+' / '+str(r.get('UNIT_NAME','')) for r in meta if any(w in str(r.get('ITEM_NAME','')) for w in ('국고','기업'))]
+     raise ValueError('통계 항목 불일치: '+label+' · 후보 '+str(len(matches))+'건 · '+', '.join(candidates[:8]))
     item=matches[0]; ic=item['ITEM_CODE']; a=(now-datetime.timedelta(days=365)).strftime('%Y%m%d') if cycle=='D' else start; b=now.strftime('%Y%m%d' if cycle=='D' else '%Y%m')
     block=api('StatisticSearch',1,1000,code,cycle,a,b,ic); rows=block['row']
     if int(block.get('list_total_count',len(rows)))>len(rows):raise ValueError('페이지 누락')
     clean=[]
     for r in rows:
-     if r.get('ITEM_CODE1')!=ic or norm(r.get('ITEM_NAME1')) not in aliases or r.get('UNIT_NAME')!='%':raise ValueError('통계 항목 불일치')
+     if r.get('ITEM_CODE1')!=ic or not name_ok(r.get('ITEM_NAME1'),aliases) or not unit_ok(r.get('UNIT_NAME')) or r.get('STAT_CODE',code)!=code:raise ValueError('통계 항목 불일치')
      try:v=float(r['DATA_VALUE'])
      except (ValueError,TypeError):continue
      if not math.isfinite(v):continue
@@ -55,11 +60,20 @@ DISTRICTS={"41591":"만세구","41593":"효행구","41595":"병점구","41597":"
 def trade(key,month,kind,region):
  service='RTMSDataSvcLandTrade' if kind=='land' else 'RTMSDataSvcInduTrade'; operation='getRTMSDataSvcLandTrade' if kind=='land' else 'getRTMSDataSvcInduTrade'
  url='https://apis.data.go.kr/1613000/'+service+'/'+operation
- rows=[]; page=1
+ rows=[]; page=1; expected=None; seen_pages=set()
  while True:
   root=ET.fromstring(get(url,{'serviceKey':key,'LAWD_CD':region,'DEAL_YMD':month,'pageNo':page,'numOfRows':1000}))
   if root.findtext('.//resultCode') not in ('00','000','0'):raise ValueError('실거래 API 응답 코드: '+str(root.findtext('.//resultCode') or root.findtext('.//returnReasonCode') or '없음'))
-  total=int(root.findtext('.//totalCount')); items=root.findall('.//item');rows.extend(items)
+  total=int(root.findtext('.//totalCount')); items=root.findall('.//item')
+  if expected is None:expected=total
+  if total!=expected:raise ValueError('페이지 누락: 조회 중 전체 건수 변경')
+  fingerprint=tuple(ET.tostring(x) for x in items)
+  if items and fingerprint in seen_pages:raise ValueError('페이지 누락: 동일 페이지 반복')
+  seen_pages.add(fingerprint)
+  for item in items:
+   actual=(item.findtext('sggCd') or item.findtext('sggCode') or '').strip()
+   if actual and actual!=region:raise ValueError('페이지 누락: 요청 지역과 응답 지역 불일치')
+  rows.extend(items)
   if len(rows)>total:raise ValueError('페이지 누락 또는 중복')
   if len(rows)==total:break
   if not items:raise ValueError('페이지 누락')
@@ -88,7 +102,7 @@ def diagnostic(e):
  if isinstance(e,TimeoutError):return '응답 시간 초과'
  if isinstance(e,ET.ParseError):return 'XML 응답 형식 오류'
  if isinstance(e,json.JSONDecodeError):return 'JSON 응답 형식 오류'
- if isinstance(e,ValueError) and str(e).startswith(('ECOS_KEY 미설정','DATA_GO_KR_KEY 미설정','ECOS 응답 코드:','실거래 API 응답 코드:','통계 항목 불일치','페이지 누락','조회 한도 초과')):return str(e)[:100]
+ if isinstance(e,ValueError) and str(e).startswith(('ECOS_KEY 미설정','DATA_GO_KR_KEY 미설정','ECOS 응답 코드:','실거래 API 응답 코드:','통계 항목 불일치','페이지 누락','조회 한도 초과')):return str(e)[:350]
  return '응답 처리 실패: '+type(e).__name__
 def archive(out):
  with sqlite3.connect('market_history.sqlite3') as db:
@@ -102,6 +116,23 @@ import threading,time
 collection_lock=threading.Lock()
 KST=datetime.timezone(datetime.timedelta(hours=9))
 auto_state={'running':False,'last_attempt':None,'market':'대기','policy':'대기'}
+def national_counts():
+ # Operator supplies verified official monthly contract-count totals; never infer from local data.
+ raw=os.getenv('NATIONAL_COUNTS_JSON','')
+ if not raw:return {}
+ try:
+  import re
+  obj=json.loads(raw); result={}
+  for k in ('national_land','national_factory'):
+   rows=[]; seen=set()
+   for r in obj.get(k,[]):
+    date=r['date']; count=r['count']; source=r['source']
+    if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])',date) or type(count) is not int or count<0 or not isinstance(source,str) or not source.strip() or date in seen:raise ValueError('invalid national counts')
+    seen.add(date);rows.append({'date':date,'count':count,'source':source[:300]})
+   result[k]=sorted(rows,key=lambda r:r['date'])
+  return result
+ except (ValueError,TypeError,KeyError,AttributeError):return {}
+
 def collect_market():
  out={'series':{},'errors':{},'transactions':[],'retrieved':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).isoformat(),'region':('화성시 4개 구 통합' if os.getenv('REGION_CODE','all')=='all' else DISTRICTS[os.getenv('REGION_CODE')])+' (API 관할 검증 필요)' }
  now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date(); months=[(now.year+(now.month-1-i)//12,(now.month-1-i)%12+1) for i in range(int(os.getenv("MARKET_MONTHS","12")),-1,-1)]; dates=[f'{y}{m:02}' for y,m in months]
@@ -140,6 +171,7 @@ def collect_market():
     data.append({'date':month[:4]+'-'+month[4:],'count':None if failed else len(rows),'amount':sum(r['amount'] for r in rows) if not failed and all(r['amount'] is not None for r in rows) else None,'price':statistics.median(prices) if prices and not failed else None,'price_samples':len(prices),'building_price':statistics.median(bp) if bp and not failed else None,'building_samples':len(bp),'source':'국토교통부 실거래 API (잠정 집계)','details':details})
    out['series'][kind]=data
   except Exception as e:out['errors'][kind]=diagnostic(e)
+ out['series'].update(national_counts())
  try:
   track(out)
   archive(out)
@@ -260,7 +292,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.2.3 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.2.5 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
