@@ -157,26 +157,8 @@ def national_counts(dates):
    if not key:raise ValueError('KOSIS_KEY 미설정')
    query={'orgId':'408','tblId':table,'itmId':items+'T1','objL1':'ALL','objL2':'ALL' if kind=='factory' else '',**{'objL'+str(i):'' for i in range(3,9)},'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','newEstPrdCnt':'2'}
    if kind=='factory':
-    if nationwide:query['objL1']=nationwide
-    query['newEstPrdCnt']='1'
-    query['outputFields']='ORG_ID+TBL_ID+OBJ_ID+NM+ITM_ID+ITM_NM+UNIT_NM+PRD_SE+PRD_DE+'
+    query.update(objL1='13102114396A.0001+',objL2='13102114396B.00010003+',itmId=items+'T1+',newEstPrdCnt='2',outputFields='ORG_ID+TBL_ID+TBL_NM+OBJ_ID+NM+ITM_ID+ITM_NM+UNIT_NM+PRD_SE+PRD_DE+')
    rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
-   if kind=='factory' and isinstance(rows,list) and rows and 'err' not in rows[0]:
-    periods=sorted({str(r.get('PRD_DE','')) for r in rows if re.fullmatch(r'\d{6}',str(r.get('PRD_DE','')))})
-    if periods:
-     t=datetime.datetime.strptime(periods[-1],'%Y%m').date()-datetime.timedelta(days=1)
-     q=dict(query);q.pop('newEstPrdCnt',None);q.update(startPrdDe=t.strftime('%Y%m'),endPrdDe=t.strftime('%Y%m'))
-     part=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',q))
-     if isinstance(part,list) and part and 'err' not in part[0]:rows.extend(part)
-   if kind=='factory' and ((isinstance(rows,dict) and str(rows.get('err'))=='31') or (isinstance(rows,list) and rows and str(rows[0].get('err'))=='31')):
-    rows=[]
-    for offset in range(1,7):
-     t=datetime.datetime.now(KST).date().replace(day=1)
-     m=(t.year*12+t.month-1-offset); period=f'{m//12}{m%12+1:02}'
-     q=dict(query);q.pop('newEstPrdCnt',None);q.update(startPrdDe=period,endPrdDe=period)
-     part=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',q))
-     if isinstance(part,list) and part and 'err' not in part[0]:rows.extend(part)
-     if len({r.get('PRD_DE') for r in rows})>=2:break
    if isinstance(rows,dict) or (isinstance(rows,list) and rows and isinstance(rows[0],dict) and 'err' in rows[0]):
     err=rows if isinstance(rows,dict) else rows[0]
     code=str(err.get('err',err.get('code','unknown')))
@@ -192,7 +174,10 @@ def national_counts(dates):
      if r.get('C1'):nationwide=str(r['C1'])
      if norm(r.get('C2_NM')) not in ('','소계','합계','계'):continue
     else:
-     if not industrial_row(r):continue
+     if not industrial_row(r):
+      codes=[str(r.get('C'+str(i),'') or '') for i in range(1,9)]
+      if codes[0]!='13102114396A.0001' or '13102114396B.00010003' not in codes:continue
+      if any(norm(r.get('C'+str(i)+'_NM')) not in ('','전국','소계','합계','계','건물용도','공업용') for i in range(1,9)):continue
     t=str(r.get('PRD_DE',''));v=str(r.get('DT','')).replace(',','')
     if not re.fullmatch(r'\d{4}(0[1-9]|1[0-2])',t) or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
     if t in clean:raise ValueError('중복 분류: 전국 소계 확인 필요')
@@ -410,7 +395,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.3.2 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.3.3 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
