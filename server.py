@@ -157,7 +157,7 @@ def national_counts(dates):
    if not key:raise ValueError('KOSIS_KEY 미설정')
    query={'orgId':'408','tblId':table,'itmId':items+'T1','objL1':'ALL','objL2':'ALL' if kind=='factory' else '',**{'objL'+str(i):'' for i in range(3,9)},'method':'getList','apiKey':key,'format':'json','jsonVD':'Y','prdSe':'M','newEstPrdCnt':'2'}
    if kind=='factory':
-    query.update(objL1='13102114396A.0001+',objL2='13102114396B.00010003+',itmId=items+'T1+',newEstPrdCnt='2',outputFields='ORG_ID+TBL_ID+TBL_NM+OBJ_ID+NM+ITM_ID+ITM_NM+UNIT_NM+PRD_SE+PRD_DE+')
+    query.update(objL1='13102114396A.0001+',objL2='13102114396B.00010003+',itmId=items+'T1+',newEstPrdCnt='2')
    rows=json.loads(get('https://kosis.kr/openapi/Param/statisticsParameterData.do',query))
    if isinstance(rows,dict) or (isinstance(rows,list) and rows and isinstance(rows[0],dict) and 'err' in rows[0]):
     err=rows if isinstance(rows,dict) else rows[0]
@@ -169,14 +169,14 @@ def national_counts(dates):
    def norm(v):return re.sub(r'\s+','',str(v or ''))
    for r in rows:
     if str(r.get('TBL_ID'))!=table or norm(r.get('UNIT_NM')) not in ('필지','필지(필지)') or str(r.get('ITM_ID'))!=items+'T1':continue
-    if norm(r.get('C1_NM'))!='전국':continue
     if kind=='land':
+     if norm(r.get('C1_NM'))!='전국':continue
      if r.get('C1'):nationwide=str(r['C1'])
      if norm(r.get('C2_NM')) not in ('','소계','합계','계'):continue
     else:
      if not industrial_row(r):
       codes=[str(r.get('C'+str(i),'') or '') for i in range(1,9)]
-      if codes[0]!='13102114396A.0001' or '13102114396B.00010003' not in codes:continue
+      if '13102114396A.0001' not in codes or '13102114396B.00010003' not in codes:continue
       if any(norm(r.get('C'+str(i)+'_NM')) not in ('','전국','소계','합계','계','건물용도','공업용') for i in range(1,9)):continue
     t=str(r.get('PRD_DE',''));v=str(r.get('DT','')).replace(',','')
     if not re.fullmatch(r'\d{4}(0[1-9]|1[0-2])',t) or not re.fullmatch(r'[0-9]+(?:\.0+)?',v):continue
@@ -184,11 +184,12 @@ def national_counts(dates):
     clean[t]={'date':t[:4]+'-'+t[4:],'count':int(v.split('.')[0]),'unit':'필지','source':'한국부동산원 · KOSIS '+table+(' · 매매' if kind=='land' else ' · 전체 거래(매매 외 포함 가능)'),'comparable':False}
    if not clean:
     samples=[]
-    for r in rows:
-     if norm(r.get('C1_NM'))=='전국':
-      v=' / '.join(str(r.get('C'+str(i)+'_NM',''))[:30] for i in range(1,9)).strip(' /')+' · '+str(r.get('UNIT_NM',''))[:20]
-      if v not in samples:samples.append(v)
-    raise ValueError('전국 분류 또는 필지 단위 응답 확인 필요 · '+(' ; '.join(samples[:8]) or '전국 행 없음'))
+    for r in rows[:4]:
+     if not isinstance(r,dict):continue
+     fields=['TBL_ID','ITM_ID','ITM_NM','UNIT_NM','PRD_DE','DT']+[f'C{i}{suffix}' for i in range(1,9) for suffix in ('','_NM')]
+     v=' / '.join(f'{f}={str(r[f])[:45]}' for f in fields if f in r)
+     if v not in samples:samples.append(v)
+    raise ValueError('전국 분류 또는 필지 단위 응답 확인 필요 · 응답 '+str(len(rows))+'행 · '+(' ; '.join(samples[:2]) or '빈 응답'))
    result[k]=[clean[t] for t in sorted(clean)]
   except ValueError as e:errors[k]=str(e)[:600] if str(e).startswith(('KOSIS','중복 분류','전국 분류')) else diagnostic(e)
   except Exception as e:errors[k]=diagnostic(e)
@@ -395,7 +396,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__=='__main__':
  port=int(os.getenv('PORT','8769')); server=ThreadingHTTPServer(('0.0.0.0' if os.getenv('PORT') else '127.0.0.1',port),Handler)
  import webbrowser, threading
- print('TOP Finance V5.3.3 | http://127.0.0.1:8769',flush=True)
+ print('TOP Finance V5.3.4 | http://127.0.0.1:8769',flush=True)
  if not os.getenv('PORT'):threading.Timer(0.5, lambda: webbrowser.open('http://127.0.0.1:8769')).start()
  threading.Thread(target=scheduler,daemon=True).start()
  server.serve_forever()
